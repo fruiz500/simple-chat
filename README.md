@@ -45,6 +45,7 @@ cd simple-chat
 | `public/index.html` | The whole app |
 | `firestore.rules` | Security rules for the database |
 | `firebase.json` | Tells the Firebase tool what to deploy |
+| `worker/` | Optional Cloudflare Worker for a TURN relay (see [Setting up a TURN relay](#setting-up-a-turn-relay)) |
 | `LICENSE` | GNU GPL v3 |
 
 ### 2. Create a Firebase project
@@ -160,21 +161,96 @@ Each person chooses **Captions: turn on** under More. Their own browser then tra
 
 All of them are near the top of the script in `public/index.html`.
 
-- **TURN server.** Most connections work with the free STUN servers already listed. Some networks (universities, companies, some mobile carriers) block direct connections, and then people see "Could not connect". The fix is a TURN relay. Free and paid hosted ones exist (for example [Metered](https://www.metered.ca/)), or you can run your own with coturn. Add it to the list:
-
-  ```js
-  const servers = {
-      iceServers: [
-          { urls: ['stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] },
-          { urls: 'turn:your.turn.host:3478', username: 'USER', credential: 'PASSWORD' }
-      ]
-  };
-  ```
-
-  Remember that the username and credential are then visible in the page.
+- **TURN relay (`TURN_WORKER`).** Needed when someone behind a strict firewall cannot connect. See [Setting up a TURN relay](#setting-up-a-turn-relay) below.
 - **Background effects files.** They load from a public CDN (`SEG_BASE`). To serve them yourself, copy the folder of the npm package `@mediapipe/selfie_segmentation` (version 0.1.1675465747) into `public/mediapipe/` and set `SEG_BASE = 'mediapipe/'`.
 - **Other CDN libraries.** Tailwind CSS, Font Awesome, the QR-code library and the Firebase SDK also load from public CDNs. The app therefore needs an internet connection and will not work offline.
 - **`appId`.** This is only the name of the top-level folder inside Firestore (`zoom-clone`). If you change it, change it in `firestore.rules` too.
+
+## Setting up a TURN relay
+
+Most connections work with the free STUN servers already in the code. Some networks (universities, companies, some mobile carriers, wifi that keeps devices apart) block direct connections, and then people see "Could not connect" on a picture. The fix is a TURN relay, which forwards the (still encrypted) video for those people only. Everyone else keeps connecting directly, and a small relay icon on a picture shows which connections go through the relay. Relayed video is capped at 500 kbps to keep the traffic down.
+
+This section uses [Cloudflare's TURN service](https://developers.cloudflare.com/realtime/turn/). A small Cloudflare Worker keeps your TURN key secret and gives each browser credentials that expire after 24 hours, so nothing secret goes into `index.html`. The Worker code is in the `worker` folder of this repository.
+
+**Cost.** Check Cloudflare's [current pricing](https://developers.cloudflare.com/realtime/pricing/) before relying on the relay. At the time of writing, Cloudflare's TURN page says relayed traffic is free only when used with their SFU (which Simple Chat does not use), and otherwise costs $0.05 per GB. At the 500 kbps cap that is roughly 0.2 GB per relayed person per hour. Direct connections cost nothing. Look at the usage page in the dashboard after your first relayed calls.
+
+You need a free Cloudflare account and [Node.js](https://nodejs.org) (LTS version) on your computer.
+
+### 1. Create a TURN key
+
+In the Cloudflare dashboard, open **Realtime** (also called Calls), then **TURN Server**, and create a TURN app. The page shows two values. Copy both somewhere private right away; the second may be shown only once:
+
+- **Turn Token ID**: a 32-character code that names the key. Not secret.
+- **API Token**: the key's secret. Treat it like a password.
+
+This "API Token" is not the same as the account API tokens under My Profile, API Tokens. You do not need one of those.
+
+### 2. Configure the Worker
+
+Open `worker/wrangler.toml` and set `ALLOWED_ORIGINS` to the address of your app, for example:
+
+```toml
+ALLOWED_ORIGINS = "https://your-project.web.app"
+```
+
+Use the exact address, starting with `https://` and with no slash at the end. To allow several addresses (for example a custom domain, or `http://localhost:5000` for testing), separate them with commas and no spaces. The Worker refuses requests from any other address, so other sites cannot use your relay.
+
+### 3. Sign in and store the two values
+
+In a terminal, in the `worker` folder:
+
+```
+npx wrangler login
+npx wrangler secret put TURN_KEY_ID
+npx wrangler secret put TURN_KEY_SECRET
+```
+
+Run the two `secret put` commands one at a time. Each one prompts "Enter a secret value" (Wrangler calls every stored value a secret):
+
+- for `TURN_KEY_ID`, paste the **Turn Token ID**;
+- for `TURN_KEY_SECRET`, paste the **API Token**.
+
+Pasting the wrong value at a prompt is the most common mistake; see the checks in step 5.
+
+### 4. Deploy the Worker
+
+```
+npx wrangler deploy
+```
+
+The first time, Wrangler asks you to choose a `workers.dev` subdomain (any name you like). It then prints the Worker's address, such as `https://simple-chat-worker.your-name.workers.dev`. A new address can take a few minutes to start working.
+
+### 5. Check the Worker
+
+Open your app in Chrome, open the console (Command-Option-J on a Mac, Ctrl-Shift-J on Windows), and paste:
+
+```js
+fetch('https://simple-chat-worker.your-name.workers.dev').then(r => r.text()).then(console.log)
+```
+
+You should see a list of `turn:` addresses with a username and credential. If instead you see:
+
+| Reply | Meaning |
+| --- | --- |
+| `{"error":"TURN credential error","status":404}` | `TURN_KEY_ID` is wrong, or belongs to a key you deleted. Store the Turn Token ID again. |
+| `{"error":"TURN credential error","status":401}` (or 403) | `TURN_KEY_SECRET` does not match the key. Store the API Token again. |
+| `Forbidden`, or a CORS error | The page's address is not in `ALLOWED_ORIGINS`. |
+
+After changing a stored value, run `npx wrangler deploy` again.
+
+### 6. Point the app at the Worker
+
+In `public/index.html`, near the top of the script, set:
+
+```js
+const TURN_WORKER = 'https://simple-chat-worker.your-name.workers.dev';
+```
+
+Then `firebase deploy --only hosting`. When someone joins a meeting, the app fetches fresh credentials from the Worker. If the Worker cannot be reached, the app carries on with STUN only and writes "TURN unavailable" in the console.
+
+**Testing the relay.** To see a relayed connection without a strict network, join from a phone on cellular data with wifi off, or check `chrome://webrtc-internals` during a call: a candidate type of `relay` on either side of the selected pair means the call goes through the relay. Do not leave a forced-relay setting (`iceTransportPolicy: 'relay'`) in the deployed file: it sends every call through the relay.
+
+**Other providers.** Any TURN service works. If a provider gives you a fixed username and password instead of a Worker, add an entry with `urls`, `username` and `credential` to `STUN_SERVERS` instead. Those values are then visible to anyone who opens the page, so prefer a provider with a monthly cap or short-lived credentials.
 
 ## Security and privacy
 
@@ -202,8 +278,11 @@ All of them are near the top of the script in `public/index.html`.
 | `auth/operation-not-allowed` or sign-in errors | Anonymous sign-in is not enabled (step 3). |
 | "Missing or insufficient permissions" | The rules were not deployed, or `appId` and the rules disagree. Run `firebase deploy --only firestore:rules`. |
 | Console says the project is in Datastore mode | Create a new Firebase project (step 4). |
-| People join but "Could not connect" | A network is blocking direct connections. Add a TURN server. |
+| People join but "Could not connect" | A network is blocking direct connections. [Add a TURN server](#setting-up-a-turn-relay). |
+| An Android phone always connects through the relay, even on the same wifi | Android 17 blocks apps from the local network unless allowed. Open Settings, Apps, Chrome, Permissions, Nearby devices, and choose Allow. Then reload the page. |
+| Two devices on the same wifi connect through the relay, or not at all | The router or mesh system keeps wireless devices apart. Turn off "client isolation" or "AP isolation", put both devices on the same network name and mesh node, or use a phone hotspot. |
 | No sound from someone | The browser needs a click on the page before it plays sound, or the microphone is muted or blocked in the browser's site settings. |
+| Screen sharing only offers browser windows (macOS) | The browser is not allowed to record the screen. Open System Settings (System Preferences on older macOS), Privacy & Security, Screen Recording, tick your browser, then quit it fully (Command-Q) and reopen it. |
 | Camera or microphone blocked | Allow them in the browser's site settings for your address, and reload. |
 | A change does not appear on a phone | Reload, or clear the site data; phones cache aggressively. |
 

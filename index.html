@@ -95,6 +95,7 @@
                         <span class="text-sm font-semibold leading-tight">Meeting Room</span>
                         <span id="roomStatus" class="text-[10px] text-zinc-400 leading-tight">Starting...</span>
                     </div>
+                    <button id="fsBtn" title="Full screen" class="hidden ml-1 w-8 h-8 rounded-lg hover:bg-zinc-700 text-zinc-200 flex items-center justify-center"><i class="fas fa-expand"></i></button>
                 </div>
 
                 <!-- Join / Create (hidden once in a meeting) -->
@@ -257,13 +258,30 @@
         };
         const appId = 'zoom-clone';   // folder name inside Firestore
 
-        // STUN finds your public address. Add a TURN server here if people on strict
-        // networks can't connect, e.g. { urls: 'turn:host:3478', username: '...', credential: '...' }
-        const servers = {
-            iceServers: [
-                { urls: ['stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }
-            ]
-        };
+        // Free STUN servers find each browser's public address
+        const STUN_SERVERS = [
+            { urls: ['stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }
+        ];
+        // Optional TURN relay for strict networks: the address of your Cloudflare Worker
+        // (see "Setting up a TURN relay" in the README). Leave empty to use STUN only.
+        const TURN_WORKER = '';
+        let servers = { iceServers: STUN_SERVERS };
+
+        // Fetches short-lived TURN credentials from the Worker. Falls back to STUN on any failure.
+        async function loadIceServers() {
+            if (!TURN_WORKER) return;
+            try {
+                const r = await fetch(TURN_WORKER, { cache: 'no-store' });
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+                const data = await r.json();
+                if (Array.isArray(data.iceServers) && data.iceServers.length) {
+                    servers = { iceServers: [...STUN_SERVERS, ...data.iceServers] };
+                }
+            } catch (e) {
+                console.warn('TURN unavailable, using STUN only:', e);
+                servers = { iceServers: STUN_SERVERS };
+            }
+        }
         // =============================================================================
 
         let app, auth, db, currentUser = null;
@@ -361,7 +379,7 @@
                     <span class="status-text text-xs font-medium">Connecting...</span>
                 </div>
                 <div class="absolute bottom-3 left-3 bg-zinc-900/80 backdrop-blur-sm px-2.5 py-1 rounded text-xs font-medium border border-zinc-700/50 flex items-center gap-2 z-10">
-                    <i class="mic fas fa-microphone text-zinc-400"></i><span class="name"></span>
+                    <i class="mic fas fa-microphone text-zinc-400"></i><span class="name"></span><i class="relay hidden fas fa-tower-broadcast text-amber-400" title="Connected through the relay (TURN) server"></i>
                 </div>`;
             tile.title = 'Double-click for full screen';
             tile.classList.add('group');
@@ -396,10 +414,14 @@
             const vid = tile.querySelector('video');
             vid.addEventListener('loadedmetadata', layoutGrid);
             vid.addEventListener('resize', layoutGrid);
-            tile.ondblclick = () => {
-                if (document.fullscreenElement) document.exitFullscreen();
-                else tile.requestFullscreen?.();
-            };
+            const fsb = document.createElement('button');
+            fsb.className = 'pin absolute bottom-2 right-2 z-30 w-8 h-8 rounded-lg bg-zinc-900/70 hover:bg-zinc-700 text-zinc-200 text-xs flex items-center justify-center';
+            fsb.title = 'Show this picture full screen';
+            fsb.innerHTML = '<i class="fas fa-expand"></i>';
+            fsb.onclick = (e) => { e.stopPropagation(); toggleTileFullscreen(tile); };
+            fsb.ondblclick = (e) => e.stopPropagation();
+            tile.appendChild(fsb);
+            tile.ondblclick = () => toggleTileFullscreen(tile);
             videoGrid.appendChild(tile);
             layoutGrid();
             return tile;
@@ -560,6 +582,8 @@
             await initMedia();
             refreshLocal();
             setInterval(levelLoop, 150);
+            setInterval(() => peers.forEach(checkRoute), 15000);
+            setupFullscreen();
 
             if (firebaseConfig.apiKey.startsWith('PASTE')) {
                 setStatus('Paste your Firebase config into the file', true);
@@ -983,6 +1007,7 @@
         });
 
         async function enterRoom(id, pwd, key) {
+            await loadIceServers();
             myName = nameInput.value.trim() || 'Guest';
             camOnly = $('camOnlyChk').checked;
             if (camOnly) await goCameraOnly();
@@ -1031,6 +1056,59 @@
             else awaitCall(pid, data.name || 'Guest');
         }
 
+        // ---------------- Full screen ----------------
+        const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement;
+        const fsExit = () => (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+        function fsEnter(el) {
+            const f = el.requestFullscreen || el.webkitRequestFullscreen;
+            if (f) { const r = f.call(el); if (r?.catch) r.catch(() => {}); return true; }
+            return false;
+        }
+        function toggleTileFullscreen(tile) {
+            if (fsElement()) { fsExit(); return; }
+            if (!fsEnter(tile)) tile.querySelector('video').webkitEnterFullscreen?.();   // iPhone: only a video can go full screen
+        }
+        function setupFullscreen() {
+            if (!(document.fullscreenEnabled || document.webkitFullscreenEnabled)) return;   // iPhone Safari has no page full screen
+            const b = $('fsBtn');
+            b.classList.remove('hidden');
+            b.onclick = (e) => { e.stopPropagation(); if (fsElement()) fsExit(); else fsEnter(document.documentElement); };
+            const sync = () => {
+                const on = fsElement() === document.documentElement;
+                b.innerHTML = on ? '<i class="fas fa-compress"></i>' : '<i class="fas fa-expand"></i>';
+                b.title = on ? 'Exit full screen' : 'Full screen';
+            };
+            document.addEventListener('fullscreenchange', sync);
+            document.addEventListener('webkitfullscreenchange', sync);
+        }
+
+        // ---------------- Relay (TURN) use and video bitrate ----------------
+        // Direct connections get up to 1.5 Mbps of video; connections through the relay are held
+        // to 500 kbps, so a TURN allowance lasts about three times longer.
+        const BITRATE_DIRECT = 1500000, BITRATE_RELAY = 500000;
+        async function isRelayed(pc) {
+            const st = await pc.getStats();
+            let pair = null;
+            st.forEach((r) => { if (r.type === 'transport' && r.selectedCandidatePairId) pair = st.get(r.selectedCandidatePairId); });
+            if (!pair) st.forEach((r) => { if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) pair = r; });
+            if (!pair) return false;
+            return st.get(pair.localCandidateId)?.candidateType === 'relay' || st.get(pair.remoteCandidateId)?.candidateType === 'relay';
+        }
+        async function checkRoute(peer) {
+            if (!peer.connected || peer.pc.connectionState !== 'connected') return;
+            let relay = false;
+            try { relay = await isRelayed(peer.pc); } catch (e) { return; }
+            peer.tile?.querySelector('.relay').classList.toggle('hidden', !relay);
+            const s = peer.videoSender;
+            if (!s?.getParameters) return;
+            const prm = s.getParameters();
+            if (!prm.encodings?.length) return;
+            const want = relay ? BITRATE_RELAY : BITRATE_DIRECT;
+            if (prm.encodings[0].maxBitrate === want) return;
+            prm.encodings[0].maxBitrate = want;
+            s.setParameters(prm).catch(() => {});
+        }
+
         function createPeer(pid, name) {
             const pc = new RTCPeerConnection(servers);
             const peer = {
@@ -1058,6 +1136,7 @@
                     peer.connected = true;
                     clearTimeout(peer.timer);
                     setTileStatus(peer.tile, null);
+                    setTimeout(() => checkRoute(peer), 1000);
                 } else if (s === 'disconnected') {
                     setTileStatus(peer.tile, 'Reconnecting...');
                 } else if (s === 'failed') {
