@@ -32,11 +32,10 @@
             window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
         }
     </script>
-    <!-- Tailwind CSS for styling -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <!-- Font Awesome for icons -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+    <!-- Styling, icons and QR code are served with the app (no outside requests) -->
+    <link rel="stylesheet" href="fontawesome-subset.css">
+    <link rel="stylesheet" href="tailwind.css">
+    <script src="qrcode.js"></script>
     <style>
         ::-webkit-scrollbar { width: 8px; }
         ::-webkit-scrollbar-track { background: #18181b; }
@@ -117,9 +116,12 @@
                         <input id="roomPasswordInput" type="password" placeholder="Password" class="bg-zinc-800 text-white text-xs px-3 py-2 rounded border border-zinc-700 focus:outline-none focus:border-blue-500 w-24">
                         <button id="joinRoomBtn" class="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-xs px-4 py-2 rounded font-medium transition-colors">Join</button>
                     </div>
-                    <button id="createRoomBtn" class="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 border border-zinc-700/50 shadow-lg text-xs px-4 py-2 rounded-lg font-medium transition-colors flex items-center gap-2">
-                        <i class="fas fa-plus text-green-500"></i> Create New Meeting
-                    </button>
+                    <div class="flex flex-wrap justify-end items-center gap-3">
+                        <label class="text-[11px] text-zinc-400 flex items-center gap-1.5 cursor-pointer" title="In a lecture the others only watch"><input id="lectureChk" type="checkbox" class="accent-blue-600"> Lecture (others only watch)</label>
+                        <button id="createRoomBtn" class="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 border border-zinc-700/50 shadow-lg text-xs px-4 py-2 rounded-lg font-medium transition-colors flex items-center gap-2">
+                            <i class="fas fa-plus text-green-500"></i> Create New Meeting
+                        </button>
+                    </div>
                     <span class="text-[10px] text-zinc-500">Leave Password empty to get a random one.</span>
                     <label id="camOnlyLbl" class="hidden text-[11px] text-zinc-400 items-center gap-1.5 cursor-pointer"><input id="camOnlyChk" type="checkbox" class="accent-blue-600"> Camera only (no mic, no sound, rear camera)</label>
                 </div>
@@ -137,6 +139,7 @@
                     <button id="copyLinkBtn" class="mt-1 text-xs bg-zinc-800 hover:bg-zinc-700 px-3 py-1.5 rounded transition-colors"><i class="fas fa-link mr-1"></i> <span>Copy invite link</span></button>
                     <button id="copyCamLinkBtn" class="text-xs bg-zinc-800 hover:bg-zinc-700 px-3 py-1.5 rounded transition-colors"><i class="fas fa-camera mr-1"></i> <span>Copy camera-only link</span></button>
                     <button id="qrBtn" class="text-xs bg-zinc-800 hover:bg-zinc-700 px-3 py-1.5 rounded transition-colors"><i class="fas fa-qrcode mr-1"></i> <span>Show QR code (camera-only)</span></button>
+                    <button id="qrViewBtn" class="hidden text-xs bg-zinc-800 hover:bg-zinc-700 px-3 py-1.5 rounded transition-colors"><i class="fas fa-qrcode mr-1"></i> <span>Show QR code (viewers)</span></button>
                     <div id="qrBox" class="hidden bg-white p-1 rounded" style="width:176px"></div>
                 </div>
             </div>
@@ -306,6 +309,14 @@
         let isScreenSharing = false;
         let currentCamId = null, defaultCamId = null, cameraList = [];
         let camOnly = false;        // this device is only a camera (no mic, no sound)
+        let isLecture = false;      // this meeting is a lecture: the viewers only watch
+        let iPresent = true;        // I send my picture and sound (always true outside a lecture)
+        let wantLecture = false, wantPresent = false;   // what the link asked for (&lecture=1, &present=1)
+        let lecInfo = '', lecCpu = false;               // upload figures shown to a presenter
+        let speakerId = null, relay = null;             // presenter: the viewer who has the floor, and the audio mix for the class
+        let speaking = false;                           // viewer: my microphone is open because the presenter invited me
+        let showSpeaker = true;   // green ring around whoever is talking (a setting in the More menu, remembered)
+        try { showSpeaker = localStorage.getItem('zc_hl') !== '0'; } catch (e) {}
         let stripPos = null;   // where the small pictures go: right, bottom, left, top (null = automatic)
         try { stripPos = localStorage.getItem('zc_strip') || null; } catch (e) {}
         let pinnedKey = null;       // which picture is enlarged on this screen ('me' or a participant id)
@@ -366,8 +377,11 @@
 
         function updateCounts() {
             const connected = [...peers.values()].filter(p => p.connected).length;
-            $('peopleCount').innerText = String(connected + 1);
-            if (roomRef) setStatus(connected === 0 ? 'In meeting - waiting for others' : `In meeting - ${connected + 1} people`);
+            $('peopleCount').innerText = (isLecture && !iPresent) ? '-' : String(connected + 1);
+            if (isLecture && roomRef) {
+                setStatus(!iPresent ? (connected ? 'Lecture - watching' : 'Lecture - waiting for the presenter')
+                                    : `Lecture - ${connected} connected${lecInfo}`, iPresent && lecCpu);
+            } else if (roomRef) setStatus(connected === 0 ? 'In meeting - waiting for others' : `In meeting - ${connected + 1} people`);
         }
 
         function setBusy(busy) {
@@ -432,6 +446,14 @@
             fsb.onclick = (e) => { e.stopPropagation(); toggleTileFullscreen(tile); };
             fsb.ondblclick = (e) => e.stopPropagation();
             tile.appendChild(fsb);
+            const spk = document.createElement('button');
+            spk.className = 'pin speak absolute bottom-2 z-30 w-8 h-8 rounded-lg bg-zinc-900/70 hover:bg-zinc-700 text-zinc-200 text-xs flex items-center justify-center';
+            spk.style.right = '3rem'; spk.style.display = 'none';
+            spk.title = 'Let this person speak';
+            spk.innerHTML = '<i class="fas fa-microphone-slash text-red-400"></i>';
+            spk.onclick = (e) => { e.stopPropagation(); toggleSpeaker(tile.dataset.key); };
+            spk.ondblclick = (e) => e.stopPropagation();
+            tile.appendChild(spk);
             tile.ondblclick = () => toggleTileFullscreen(tile);
             videoGrid.appendChild(tile);
             layoutGrid();
@@ -446,8 +468,15 @@
             tile.querySelector('.avatar').classList.toggle('hidden', cam);
             const micIcon = tile.querySelector('.mic');
             micIcon.className = role === 'camera' ? 'mic fas fa-camera text-zinc-400'
+                : role === 'viewer' ? (mic ? 'mic fas fa-microphone text-green-400' : 'mic fas fa-microphone-slash text-red-500')
                 : mic ? 'mic fas fa-microphone text-zinc-400' : 'mic fas fa-microphone-slash text-red-500';
             tile.querySelector('video').classList.toggle('contain', !!screen);
+            const sb = tile.querySelector('.speak');
+            if (sb) {
+                sb.style.display = (isLecture && iPresent && !camOnly && role === 'viewer') ? '' : 'none';
+                sb.querySelector('i').className = mic ? 'fas fa-microphone text-green-400' : 'fas fa-microphone-slash text-red-400';
+                sb.title = mic ? 'Mute this person (end their turn to speak)' : 'Let this person speak';
+            }
         }
 
         function setTileStatus(tile, text) {
@@ -525,7 +554,7 @@
                 mic: hasAudio() && !isAudioMuted,
                 cam: isScreenSharing || (hasCamera() && !isVideoStopped),
                 screen: isScreenSharing,
-                role: camOnly ? 'camera' : 'person',
+                role: camOnly ? 'camera' : (isLecture && !iPresent) ? 'viewer' : 'person',
                 hand: myHand,
                 rec: isRecording
             };
@@ -562,6 +591,15 @@
             }
         }
 
+        // The green ring stays on for a moment after the voice stops, so gaps between words don't make it blink
+        const RING_HOLD_MS = 800;
+        const lastLoud = new WeakMap();
+        function setSpeakingRing(tile, loud) {
+            const now = performance.now();
+            if (loud) lastLoud.set(tile, now);
+            tile.classList.toggle('speaking', showSpeaker && now - (lastLoud.get(tile) ?? -Infinity) < RING_HOLD_MS);
+        }
+
         function levelLoop() {
             if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
             const meter = $('audioMeter');
@@ -569,8 +607,8 @@
             const h = Math.min(80, Math.round(rms * 400));
             meter.style.height = `${h}%`;
             meter.style.opacity = h > 8 ? '1' : '0';
-            localTile?.classList.toggle('speaking', rms > 0.03);
-            peers.forEach(p => { if (p.tile && p.level) p.tile.classList.toggle('speaking', p.level() > 0.03); });
+            if (localTile) setSpeakingRing(localTile, rms > 0.03);
+            peers.forEach(p => { if (p.tile && p.level) setSpeakingRing(p.tile, p.level() > 0.03); });
         }
 
         // ---------------- Startup ----------------
@@ -583,6 +621,11 @@
             const params = new URLSearchParams(window.location.hash.substring(1));
             if (params.get('room')) roomIdInput.value = params.get('room');
             if (params.get('pwd')) roomPasswordInput.value = params.get('pwd');
+            wantLecture = !!params.get('lecture'); wantPresent = !!params.get('present');
+            // the lecture box is only for whoever creates a meeting; joining a meeting follows the meeting itself
+            const lecLbl = $('lectureChk').parentElement;
+            const hideLec = () => lecLbl.classList.toggle('hidden', !!roomIdInput.value.trim());
+            roomIdInput.addEventListener('input', hideLec); hideLec();
             if (params.get('cam')) {
                 $('camOnlyChk').checked = true; $('camOnlyLbl').classList.remove('hidden'); $('camOnlyLbl').classList.add('flex');
                 nameInput.value = 'Camera';
@@ -590,7 +633,7 @@
 
             setupControls();
             setupFileSharing();
-            await initMedia();
+            if (!(wantLecture && !wantPresent && !params.get('cam'))) await initMedia();   // a lecture viewer needs no camera or microphone
             refreshLocal();
             setInterval(levelLoop, 150);
             setInterval(() => peers.forEach(checkRoute), 15000);
@@ -965,14 +1008,14 @@
             const id = randomId(10);
             const key = await sha256Hex(`${id}|${pwd}`);
             try {
-                await setDoc(doc(db, ...BASE, 'zoom_rooms', key), { createdAt: Date.now() });
+                await setDoc(doc(db, ...BASE, 'zoom_rooms', key), { createdAt: Date.now(), lecture: $('lectureChk').checked });
             } catch (e) {
                 console.error(e);
                 setStatus(`Could not create meeting: ${e.code || e.message}`, true);
                 setBusy(false);
                 return;
             }
-            await enterRoom(id, pwd, key);
+            await enterRoom(id, pwd, key, $('lectureChk').checked, true);
         };
 
         joinRoomBtn.onclick = async () => {
@@ -998,7 +1041,7 @@
                 setBusy(false);
                 return;
             }
-            await enterRoom(id, pwd, key);
+            await enterRoom(id, pwd, key, !!snap.data().lecture, false);
         };
 
         let infoTimer = null, infoHover = false;
@@ -1017,11 +1060,15 @@
             if (e.clientX > window.innerWidth - 150 && e.clientY < 70) showInfo(2500);
         });
 
-        async function enterRoom(id, pwd, key) {
+        async function enterRoom(id, pwd, key, lecture = false, creator = false) {
             await loadIceServers();
             myName = nameInput.value.trim() || 'Guest';
             camOnly = $('camOnlyChk').checked;
-            if (camOnly) await goCameraOnly();
+            isLecture = !!lecture;
+            iPresent = !isLecture || creator || wantPresent || camOnly;   // camera-only devices always present
+            if (!isLecture && !localStream) await initMedia();   // the link said lecture, but this meeting is not one
+            if (!iPresent) viewerMode();
+            else if (camOnly) await goCameraOnly();
             if (!camOnly) { try { localStorage.setItem('zc_name', nameInput.value.trim()); } catch (e) {} }
             nameInput.disabled = true;
             roomIdPlain = id; roomPwd = pwd;
@@ -1029,16 +1076,17 @@
             myId = randomId(12);
             audioCtx?.resume().catch(() => {});
 
-            history.replaceState(null, '', `#room=${formatId(id)}&pwd=${encodeURIComponent(pwd)}`);
+            history.replaceState(null, '', `#room=${formatId(id)}&pwd=${encodeURIComponent(pwd)}${isLecture ? '&lecture=1' + (iPresent ? '&present=1' : '') : ''}`);
             $('currentRoomIdTxt').innerText = formatId(id);
             $('currentRoomPassTxt').innerText = pwd;
             $('joinPanel').classList.add('hidden');
             $('roomInfoPanel').classList.remove('hidden');
             showInfo();
             refreshLocal();
+            lectureSetup();
 
             try {
-                await setDoc(doc(roomRef, 'participants', myId), { name: myName, joinedAt: Date.now() });
+                await setDoc(doc(roomRef, 'participants', myId), { name: myName, joinedAt: Date.now(), present: iPresent });
             } catch (e) {
                 console.error(e);
                 setStatus(`Could not join: ${e.code || e.message}`, true);
@@ -1058,13 +1106,204 @@
             updateCounts();
         }
 
+        // ---------------- Lecture mode ----------------
+        // In a lecture the presenters (whoever created it, camera-only devices, and anyone who opens
+        // a link with &present=1) send their picture and sound. Everyone else is a viewer: viewers
+        // connect only to the presenters and only receive, so n viewers need n connections
+        // instead of n x (n - 1) / 2, and the viewers' devices have almost nothing to do.
+        const LECTURE_BUDGET = 6000000;   // upload to aim for in total (bits per second), shared among the viewers
+        function callDirection(theirPresent, kind = 'video') {
+            if (isLecture && kind === 'audio') return 'sendrecv';   // a viewer can be invited to speak later, with no new negotiation
+            if (!iPresent) return 'recvonly';
+            return (!isLecture || theirPresent) ? 'sendrecv' : 'sendonly';
+        }
+        // Many computers encode H.264 in hardware, which is far cheaper than software VP8 when
+        // the same picture is encoded once per viewer. VP8 stays in the list as a fallback.
+        function preferH264(transceiver) {
+            if (!isLecture || !transceiver?.setCodecPreferences || !window.RTCRtpSender?.getCapabilities) return;
+            try {
+                const codecs = RTCRtpSender.getCapabilities('video').codecs;
+                const h264 = codecs.filter((c) => /h264/i.test(c.mimeType));
+                if (!h264.length) return;
+                transceiver.setCodecPreferences([...h264, ...codecs.filter((c) => !/h264/i.test(c.mimeType))]);
+            } catch (e) { console.warn('Codec preference not set', e); }
+        }
+        function viewerMode() {   // a viewer sends nothing: release camera and microphone, hide their buttons
+            localStream?.getTracks().forEach((t) => t.stop());
+            localStream = null; localLevel = null;
+            ['muteBtn', 'videoBtn', 'shareBtn', 'camBtn', 'fxBtn'].forEach((id) => $(id).classList.add('hidden'));
+            $('permissionError').classList.add('hidden');
+            localTile.querySelector('video').srcObject = null;
+            localTile.remove();   // a viewer needs no picture of themselves
+            layoutGrid();
+        }
+        function lectureSetup() {
+            if (!isLecture) return;
+            if (!iPresent) { $('copyCamLinkBtn').classList.add('hidden'); $('qrBtn').classList.add('hidden'); return; }
+            $('qrViewBtn').classList.remove('hidden');
+            if (!camOnly) pinnedKey = 'me';
+            setInterval(lectureStats, 3000);
+        }
+        // What a presenter sends to each viewer: smaller pictures, 15 frames a second, and a share
+        // of the upload budget. Slides and a document camera keep a higher resolution than a face.
+        function lectureSendParams(relay) {
+            if (!isLecture || !iPresent) return null;
+            const n = Math.max(1, [...peers.values()].filter((p) => p.connected).length);
+            let bps = Math.max(250000, Math.min(1200000, Math.floor(LECTURE_BUDGET / n)));
+            if (relay) bps = Math.min(bps, 400000);
+            const h = currentVideoTrack()?.getSettings?.().height || 0;
+            const target = (isScreenSharing || camOnly) ? 720 : 480;
+            return { maxBitrate: bps, maxFramerate: 15, scaleResolutionDownBy: h > target ? Math.round(h / target * 100) / 100 : 1 };
+        }
+        // Shows the presenter how many are connected, the upload rate, and whether the computer is overloaded
+        let lecPrev = new Map(), lecTime = 0;
+        async function lectureStats() {
+            const now = performance.now();
+            let bytes = 0, cpu = false;
+            for (const p of peers.values()) {
+                if (!p.connected || p.state.role !== 'viewer') continue;
+                try {
+                    (await p.pc.getStats()).forEach((r) => {
+                        if (r.type !== 'outbound-rtp' || r.kind !== 'video') return;
+                        bytes += r.bytesSent - (lecPrev.get(p.id) || 0);
+                        lecPrev.set(p.id, r.bytesSent);
+                        if (r.qualityLimitationReason === 'cpu') cpu = true;
+                    });
+                } catch (e) {}
+            }
+            const dt = lecTime ? (now - lecTime) / 1000 : 0;
+            lecTime = now;
+            if (dt > 0) {
+                lecInfo = ` - ${(bytes * 8 / dt / 1e6).toFixed(1)} Mbps up${cpu ? ' - computer overloaded' : ''}`;
+                lecCpu = cpu;
+                updateCounts();
+            }
+        }
+
+        // ---------------- Let speak ----------------
+        // A presenter can invite one viewer at a time to speak (the microphone button on the viewer's picture).
+        // The viewer's microphone opens only after the viewer clicks "Start speaking". The presenter hears the
+        // viewer directly. So that the rest of the class hears too, the presenter's computer mixes the viewer's
+        // voice into the audio it sends to the other viewers. The speaker gets only the presenter's own sound,
+        // so nobody hears themselves with a delay.
+        function toggleSpeaker(pid) {
+            if (!isLecture || !iPresent) return;
+            const same = speakerId === pid;
+            endSpeaker(true);
+            if (same) return;
+            const peer = peers.get(pid);
+            if (peer?.channel?.readyState !== 'open') return toast('That person is not connected yet.');
+            speakerId = pid;
+            peer.channel.send(JSON.stringify({ type: 'speak', on: true }));
+            updateSpeakerButtons();
+            toast(`Asked ${peer.state.name} to speak. They have to click Start speaking.`);
+        }
+        function updateSpeakerButtons() {
+            peers.forEach((p) => { if (p.tile) paintTile(p.tile, p.state); });
+        }
+        function startRelay(peer) {
+            if (relay) return;
+            try {
+                const ctx = new AudioContext(), dest = ctx.createMediaStreamDestination();
+                const mic = localStream?.getAudioTracks()[0];
+                if (mic) ctx.createMediaStreamSource(new MediaStream([mic])).connect(dest);
+                ctx.createMediaStreamSource(new MediaStream(peer.stream.getAudioTracks())).connect(dest);
+                ctx.resume().catch(() => {});
+                relay = { ctx, track: dest.stream.getAudioTracks()[0] };
+            } catch (e) {
+                console.warn('Could not mix the speaker in', e);
+                toast('The rest of the class cannot hear the speaker (mixing failed). You can still hear them.');
+                return;
+            }
+            peers.forEach(applyRelay);
+        }
+        function applyRelay(p) {   // viewers other than the speaker get the mix
+            if (!relay || p.id === speakerId || p.state.role !== 'viewer') return;
+            p.audioSender?.replaceTrack(relay.track).catch(() => {});
+        }
+        function endSpeaker(notify = true) {
+            const was = speakerId;
+            speakerId = null;
+            if (relay) {
+                const mic = localStream?.getAudioTracks()[0] || null;
+                peers.forEach((p) => { if (p.state.role === 'viewer') p.audioSender?.replaceTrack(mic).catch(() => {}); });
+                try { relay.ctx.close(); } catch (e) {}
+                relay = null;
+            }
+            const peer = was && peers.get(was);
+            if (notify && peer?.channel?.readyState === 'open') peer.channel.send(JSON.stringify({ type: 'speak', on: false }));
+            updateSpeakerButtons();
+        }
+        function speakerStateChanged(peer) {   // presenter: a viewer's microphone came on or went off
+            if (!isLecture || !iPresent) return;
+            if (peer.id !== speakerId) { applyRelay(peer); return; }
+            if (peer.state.mic && !relay) startRelay(peer);
+            else if (!peer.state.mic && relay) endSpeaker(true);
+        }
+        function onSpeakMessage(peer, msg) {
+            if (!isLecture) return;
+            if (iPresent) {   // a viewer declined or finished
+                if (!msg.on && peer.id === speakerId) { endSpeaker(false); toast(`${peer.state.name} is done speaking.`); }
+                return;
+            }
+            if (msg.on) speakBar('invite');   // the presenter invites me, or ends my turn
+            else { const was = speaking; stopSpeaking(false); if (was) toast('The presenter ended your turn to speak.'); }
+        }
+        let speakEl = null;
+        function speakBar(mode) {   // viewer: a small bar with one button, 'invite' or 'live'
+            speakEl?.remove(); speakEl = null;
+            if (!mode) return;
+            const d = document.createElement('div');
+            d.className = 'fixed bg-zinc-800 border border-green-500 text-sm text-white px-4 py-3 rounded-lg shadow-xl z-50 flex items-center gap-3 flex-wrap justify-center';
+            d.style.cssText = 'bottom:6rem;left:50%;transform:translateX(-50%);max-width:92vw';
+            const t = document.createElement('span');
+            t.textContent = mode === 'invite' ? 'The presenter invites you to speak.' : 'You are speaking.';
+            const go = document.createElement('button');
+            go.className = 'bg-green-600 hover:bg-green-700 px-3 py-1.5 rounded font-medium';
+            go.textContent = mode === 'invite' ? 'Start speaking' : 'Stop';
+            go.onclick = mode === 'invite' ? startSpeaking : () => stopSpeaking(true);
+            d.append(t, go);
+            if (mode === 'invite') {
+                const no = document.createElement('button');
+                no.className = 'bg-zinc-700 hover:bg-zinc-600 px-3 py-1.5 rounded font-medium';
+                no.textContent = 'Not now';
+                no.onclick = () => stopSpeaking(true);
+                d.appendChild(no);
+            }
+            document.body.appendChild(d);
+            speakEl = d;
+        }
+        async function startSpeaking() {
+            let stream;
+            try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+            catch (e) { toast('The microphone is blocked. Allow it in the browser settings and try again.'); return; }
+            const track = stream.getAudioTracks()[0];
+            localStream = new MediaStream([track]);
+            localLevel = makeLevel(localStream);
+            speaking = true;
+            peers.forEach((p) => p.audioSender?.replaceTrack(track).catch(() => {}));
+            speakBar('live'); refreshLocal(); broadcast(myState());
+        }
+        function stopSpeaking(notify = true) {
+            if (speaking) {
+                speaking = false;
+                localStream?.getTracks().forEach((t) => t.stop());
+                localStream = null; localLevel = null;
+                peers.forEach((p) => p.audioSender?.replaceTrack(null).catch(() => {}));
+                refreshLocal(); broadcast(myState());
+            }
+            speakBar(null);
+            if (notify) broadcast({ type: 'speak', on: false });
+        }
+
         // ---------------- Mesh signaling ----------------
         // Every pair of participants gets its own connection. To avoid both sides
         // calling each other, the one with the larger id always makes the offer.
         function onParticipantAdded(pid, data) {
             if (peers.has(pid)) return;
-            if (myId > pid) startCall(pid, data.name || 'Guest');
-            else awaitCall(pid, data.name || 'Guest');
+            if (isLecture && !iPresent && !data.present) return;   // viewers connect only to presenters
+            if (myId > pid) startCall(pid, data.name || 'Guest', data.present !== false);
+            else awaitCall(pid, data.name || 'Guest', data.present !== false);
         }
 
         // ---------------- Full screen ----------------
@@ -1114,9 +1353,10 @@
             if (!s?.getParameters) return;
             const prm = s.getParameters();
             if (!prm.encodings?.length) return;
-            const want = relay ? BITRATE_RELAY : BITRATE_DIRECT;
-            if (prm.encodings[0].maxBitrate === want) return;
-            prm.encodings[0].maxBitrate = want;
+            const enc = prm.encodings[0];
+            const want = lectureSendParams(relay) || { maxBitrate: relay ? BITRATE_RELAY : BITRATE_DIRECT };
+            if (Object.keys(want).every((k) => enc[k] === want[k])) return;
+            Object.assign(enc, want);
             s.setParameters(prm).catch(() => {});
         }
 
@@ -1147,7 +1387,7 @@
                     peer.connected = true;
                     clearTimeout(peer.timer);
                     setTileStatus(peer.tile, null);
-                    setTimeout(() => checkRoute(peer), 1000);
+                    setTimeout(() => (isLecture && iPresent ? peers.forEach(checkRoute) : checkRoute(peer)), 1000);
                 } else if (s === 'disconnected') {
                     setTileStatus(peer.tile, 'Reconnecting...');
                 } else if (s === 'failed') {
@@ -1190,14 +1430,17 @@
         }
 
         // I make the offer
-        async function startCall(pid, name) {
+        async function startCall(pid, name, theirPresent = true) {
             const peer = createPeer(pid, name);
             const pc = peer.pc;
             const connRef = doc(roomRef, 'connections', `${myId}_${pid}`);
             peer.connRef = connRef;
 
-            peer.audioSender = pc.addTransceiver(localStream?.getAudioTracks()[0] || 'audio', { direction: 'sendrecv' }).sender;
-            peer.videoSender = pc.addTransceiver(currentVideoTrack() || 'video', { direction: 'sendrecv' }).sender;
+            const dir = callDirection(theirPresent);
+            const audioT = pc.addTransceiver((iPresent && localStream?.getAudioTracks()[0]) || 'audio', { direction: callDirection(theirPresent, 'audio') });
+            const videoT = pc.addTransceiver((iPresent && currentVideoTrack()) || 'video', { direction: dir });
+            peer.audioSender = audioT.sender; peer.videoSender = videoT.sender;
+            preferH264(videoT);
             setupChannel(peer, pc.createDataChannel('data'));
 
             pc.onicecandidate = (e) => {
@@ -1231,7 +1474,7 @@
         }
 
         // The other person makes the offer; I answer
-        function awaitCall(pid, name) {
+        function awaitCall(pid, name, theirPresent = true) {
             const peer = createPeer(pid, name);
             const pc = peer.pc;
             const connRef = doc(roomRef, 'connections', `${pid}_${myId}`);
@@ -1252,9 +1495,9 @@
                     // Attach my tracks to the audio/video slots the offer created
                     for (const t of pc.getTransceivers()) {
                         const kind = t.receiver.track.kind;
-                        t.direction = 'sendrecv';
-                        if (kind === 'audio') { peer.audioSender = t.sender; await t.sender.replaceTrack(localStream?.getAudioTracks()[0] || null); }
-                        if (kind === 'video') { peer.videoSender = t.sender; await t.sender.replaceTrack(currentVideoTrack()); }
+                        t.direction = callDirection(theirPresent, kind);
+                        if (kind === 'audio') { peer.audioSender = t.sender; if (iPresent) await t.sender.replaceTrack(localStream?.getAudioTracks()[0] || null); }
+                        if (kind === 'video') { peer.videoSender = t.sender; if (iPresent) await t.sender.replaceTrack(currentVideoTrack()); preferH264(t); }
                     }
                     const answer = await pc.createAnswer();
                     await pc.setLocalDescription(answer);
@@ -1269,6 +1512,7 @@
             const peer = peers.get(pid);
             if (!peer) return;
             peers.delete(pid);
+            if (pid === speakerId) endSpeaker(false);
             peer.unsubs.forEach(u => u());
             clearTimeout(peer.timer);
             try { peer.channel?.close(); } catch (e) {}
@@ -1300,9 +1544,10 @@
             const msg = JSON.parse(data);
             if (msg.type === 'state') {
                 peer.state = { name: String(msg.name || 'Guest').slice(0, 30), mic: !!msg.mic, cam: !!msg.cam, screen: !!msg.screen,
-                               role: msg.role === 'camera' ? 'camera' : 'person', hand: !!msg.hand, rec: !!msg.rec };
-                if (peer.state.role === 'camera' && !autoPinned) { autoPinned = true; pinnedKey = peer.id; layoutGrid(); }
+                               role: msg.role === 'camera' ? 'camera' : msg.role === 'viewer' ? 'viewer' : 'person', hand: !!msg.hand, rec: !!msg.rec };
+                if ((peer.state.role === 'camera' || (isLecture && !iPresent)) && !autoPinned) { autoPinned = true; pinnedKey = peer.id; layoutGrid(); }
                 if (peer.tile) paintTile(peer.tile, peer.state);
+                speakerStateChanged(peer);
             } else if (msg.type === 'file-start') {
                 peer.incoming = { name: String(msg.name), size: Number(msg.size) || 0, chunks: [], received: 0,
                                   el: renderFileMessage(msg.name, msg.size, true, peer.state.name) };
@@ -1316,6 +1561,8 @@
                 dl.href = url;
                 dl.download = inc.name;
                 peer.incoming = null;
+            } else if (msg.type === 'speak') {
+                onSpeakMessage(peer, msg);
             } else if (msg.type === 'caption') {
                 onCaption(peer, msg);
             } else if (msg.type === 'react') {
@@ -1510,7 +1757,7 @@
             $('closeChatBtn').onclick = () => chatPane.classList.add('hidden');
 
             $('copyLinkBtn').onclick = () => {
-                const link = `${location.origin}${location.pathname}#room=${formatId(roomIdPlain)}&pwd=${encodeURIComponent(roomPwd)}`;
+                const link = `${location.origin}${location.pathname}#room=${formatId(roomIdPlain)}&pwd=${encodeURIComponent(roomPwd)}${isLecture ? '&lecture=1' : ''}`;
                 navigator.clipboard.writeText(link).then(() => {
                     const span = $('copyLinkBtn').querySelector('span');
                     span.innerText = 'Copied!';
@@ -1519,7 +1766,7 @@
             };
 
             $('copyCamLinkBtn').onclick = () => {
-                const link = `${location.origin}${location.pathname}#room=${formatId(roomIdPlain)}&pwd=${encodeURIComponent(roomPwd)}&cam=1`;
+                const link = `${location.origin}${location.pathname}#room=${formatId(roomIdPlain)}&pwd=${encodeURIComponent(roomPwd)}&cam=1${isLecture ? '&lecture=1&present=1' : ''}`;
                 navigator.clipboard.writeText(link).then(() => {
                     const span = $('copyCamLinkBtn').querySelector('span');
                     span.innerText = 'Copied!';
@@ -1621,7 +1868,8 @@
             captionsOn = !captionsOn;
             if (captionsOn) {
                 if (SpeechRec && hasAudio()) startRecog();
-                toast(SpeechRec ? 'Captions on. Your browser transcribes your voice and shares the text with the meeting.'
+                toast(isLecture && !iPresent ? 'Captions on. You will see the presenter\'s words once the presenter turns Captions on too.'
+                    : SpeechRec ? 'Captions on. Your browser transcribes your voice and shares the text with the meeting.'
                                 : 'Captions on, but this browser cannot transcribe your voice (Chrome and Edge can). You will still see the others.');
             } else {
                 try { recog?.stop(); } catch (e) {}
@@ -1640,7 +1888,10 @@
         }
 
         // ---- Raise hand and reactions ----
-        function toggleHand() { myHand = !myHand; refreshLocal(); broadcast(myState()); }
+        function toggleHand() {
+            myHand = !myHand; refreshLocal(); broadcast(myState());
+            if (isLecture && !iPresent) toast(myHand ? 'Hand raised' : 'Hand lowered');   // a viewer has no picture to show it on
+        }
         function showReaction(tile, emoji) {
             if (!tile) return;
             const d = document.createElement('div');
@@ -1651,18 +1902,23 @@
             setTimeout(() => d.remove(), 2700);
         }
         function onReact(peer, msg) { if (REACTIONS.includes(msg.emoji)) showReaction(peer.tile, msg.emoji); }
-        function sendReaction(emoji) { showReaction(localTile, emoji); broadcast({ type: 'react', emoji }); }
+        function sendReaction(emoji) {
+            showReaction(localTile, emoji); broadcast({ type: 'react', emoji });
+            if (isLecture && !iPresent) toast(`${emoji} sent`);
+        }
 
         // ---- QR code for the camera-only link ----
-        function toggleQR() {
+        function toggleQR(forViewers = false) {
             const box = $('qrBox');
             if (!box.classList.contains('hidden')) {
                 box.classList.add('hidden');
                 $('qrBtn').querySelector('span').innerText = 'Show QR code (camera-only)';
+                $('qrViewBtn').querySelector('span').innerText = 'Show QR code (viewers)';
                 return;
             }
             if (typeof qrcode === 'undefined') return toast('The QR code library did not load. Check your connection.');
-            const link = `${location.origin}${location.pathname}#room=${formatId(roomIdPlain)}&pwd=${encodeURIComponent(roomPwd)}&cam=1`;
+            const link = `${location.origin}${location.pathname}#room=${formatId(roomIdPlain)}&pwd=${encodeURIComponent(roomPwd)}` +
+                (forViewers ? '&lecture=1' : '&cam=1' + (isLecture ? '&lecture=1&present=1' : ''));
             const qr = qrcode(0, 'M');
             qr.addData(link);
             qr.make();
@@ -1670,7 +1926,7 @@
             const svg = box.querySelector('svg');
             svg.setAttribute('width', '168'); svg.setAttribute('height', '168');
             box.classList.remove('hidden');
-            $('qrBtn').querySelector('span').innerText = 'Hide QR code';
+            (forViewers ? $('qrViewBtn') : $('qrBtn')).querySelector('span').innerText = 'Hide QR code';
             showInfo();
         }
 
@@ -1765,7 +2021,8 @@
                 b.onclick = () => { menu.classList.add('hidden'); fn(); };
                 menu.appendChild(b);
             };
-            $('qrBtn').onclick = toggleQR;
+            $('qrBtn').onclick = () => toggleQR(false);
+            $('qrViewBtn').onclick = () => toggleQR(true);
             $('moreBtn').onclick = (e) => {
                 e.stopPropagation();
                 if (!menu.classList.contains('hidden')) return menu.classList.add('hidden');
@@ -1782,6 +2039,10 @@
                 menu.appendChild(row);
                 item('fa-hand', myHand ? 'Lower hand' : 'Raise hand', toggleHand);
                 item('fa-closed-captioning', captionsOn ? 'Captions: turn off' : 'Captions: turn on', toggleCaptions);
+                item('fa-eye', showSpeaker ? 'Speaker highlight: turn off' : 'Speaker highlight: turn on', () => {
+                    showSpeaker = !showSpeaker;
+                    try { localStorage.setItem('zc_hl', showSpeaker ? '1' : '0'); } catch (e) {}
+                });
                 item('fa-file-lines', `Save transcript (${transcript.length} lines)`, saveTranscript);
                 item('fa-comments', 'Save chat', saveChat);
                 item(isRecording ? 'fa-stop' : 'fa-circle', isRecording ? 'Stop recording and save' : 'Record meeting (saved on this computer)',
