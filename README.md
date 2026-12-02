@@ -43,6 +43,7 @@ cd simple-chat
 | File | Purpose |
 | --- | --- |
 | `public/index.html` | The whole app |
+| `public/` (other files) | Icons, `manifest.webmanifest` and `sw.js`, which let phones install the app |
 | `firestore.rules` | Security rules for the database |
 | `firebase.json` | Tells the Firebase tool what to deploy |
 | `worker/` | Optional Cloudflare Worker for a TURN relay (see [Setting up a TURN relay](#setting-up-a-turn-relay)) |
@@ -148,6 +149,10 @@ After editing `public/index.html`, run `firebase deploy --only hosting`. Phones 
 ### Using a phone or tablet as a second camera
 
 In the meeting box click **Copy camera-only link** (or **Show QR code** and scan it). Open it on the phone or tablet and tap **Join**. That device sends only its camera, preferring the rear one, with no microphone and no sound, so there is no echo. Everyone else sees its picture enlarged automatically. Use the thumbtack on any picture to enlarge or reduce it for yourself, and the arrows button on the enlarged picture to move the small pictures to another side.
+
+### Installing the app on a phone
+
+On Android, open your Simple Chat address in Chrome, open the menu and choose **Install app** (or **Add to Home screen**). It then opens full screen from an icon, like any app. It is the same page, so it still needs an internet connection, and it picks up updates automatically. On an iPhone, use Safari's Share button and **Add to Home Screen**.
 
 ### Captions and transcript
 
