@@ -9,6 +9,7 @@ Repository: <https://github.com/fruiz500/simple-chat>
 ## Features
 
 - Group meetings (comfortable up to about 4 to 6 people), with a meeting ID and a real password
+- Lecture mode: one presenter (or a few) sends, everyone else only watches, with chat, raise hand, reactions and captions
 - Video, audio, screen sharing (on computers), text chat and file sharing (drag a file into the chat)
 - Works on phones and tablets in the browser, with a layout for portrait screens
 - Camera switching (for example a USB document camera or an overhead camera for teaching)
@@ -43,6 +44,7 @@ cd simple-chat
 | File | Purpose |
 | --- | --- |
 | `public/index.html` | The whole app |
+| `public/tailwind.css`, `fontawesome-subset.css`, `fa-solid-subset.woff2`, `qrcode.js` | Styling, icons and QR code, served with the app |
 | `public/` (other files) | Icons, `manifest.webmanifest` and `sw.js`, which let phones install the app |
 | `firestore.rules` | Security rules for the database |
 | `firebase.json` | Tells the Firebase tool what to deploy |
@@ -146,6 +148,18 @@ After editing `public/index.html`, run `firebase deploy --only hosting`. Phones 
 3. Send the link to the people you want, by any channel you trust. Anyone with the link, or with the ID and password, can join.
 4. The bottom bar has Mute, Video, Camera (if you have more than one), Effects, Chat, Share Screen and **More**. More holds reactions, Raise hand, Captions, Save transcript, Save chat and Record.
 
+### Lecture mode (one to many)
+
+Tick **Lecture (others only watch)**, next to the **Create New Meeting** button, before you click it. (The box only appears when you are creating a meeting; people who join follow the meeting itself.) You become the presenter. The people you invite are viewers: they connect only to you, receive your picture and sound, and send nothing, so their cameras and microphones are never asked for. They can still use Chat, Raise hand, Reactions and Captions, and you see their hands and reactions on their small pictures. A viewer sees only the presenter, with no picture of themselves.
+
+**Letting a viewer speak.** Hover over a viewer's small picture (on a phone, it is always shown) and click its microphone button (a crossed-out microphone means the viewer is muted; a green one means the viewer can speak). The viewer sees "The presenter invites you to speak" and must click **Start speaking** before the microphone opens, so nobody is ever turned on without knowing. The presenter hears the viewer directly, and the presenter's computer mixes the voice into the sound sent to the other viewers, so the whole class hears. The speaker hears only the presenter, so there is no echo. One viewer speaks at a time. Click the button again (or the viewer clicks **Stop**) to end the turn.
+
+- **Invite link:** the usual **Copy invite link** works. **Show QR code (viewers)** shows a code students can scan from a projector.
+- **A phone as a document camera** works as before (**Copy camera-only link** or **Show QR code (camera-only)**). In a lecture, that device presents too, and the viewers see it as well as you.
+- **Another presenter:** anyone who opens the link with `&present=1` added at the end presents as well. Your own address bar already has it, so do not show your address bar to the class.
+- **What it costs you:** your computer compresses your picture once per viewer and uploads one copy per viewer. To keep this manageable the app sends smaller pictures (about 480p for a camera, 720p for a shared screen or a document camera) at 15 frames a second, shares an upload budget of about 6 Mbps among the viewers, and prefers H.264, which many computers encode in hardware. The status line at the top left shows how many are connected, your upload rate, and "computer overloaded" in red if your computer cannot keep up. Roughly 10 to 20 viewers is a realistic range on a modern computer, but this depends on your computer, so try it first with a few phones.
+- **Not included:** viewers cannot speak or show their cameras. Questions go through chat, raised hands and captions. For a large audience, use a broadcast service instead.
+
 ### Using a phone or tablet as a second camera
 
 In the meeting box click **Copy camera-only link** (or **Show QR code** and scan it). Open it on the phone or tablet and tap **Join**. That device sends only its camera, preferring the rear one, with no microphone and no sound, so there is no echo. Everyone else sees its picture enlarged automatically. Use the thumbtack on any picture to enlarge or reduce it for yourself, and the arrows button on the enlarged picture to move the small pictures to another side.
@@ -153,6 +167,10 @@ In the meeting box click **Copy camera-only link** (or **Show QR code** and scan
 ### Installing the app on a phone
 
 On Android, open your Simple Chat address in Chrome, open the menu and choose **Install app** (or **Add to Home screen**). It then opens full screen from an icon, like any app. It is the same page, so it still needs an internet connection, and it picks up updates automatically. On an iPhone, use Safari's Share button and **Add to Home Screen**.
+
+### Speaker highlight
+
+A green ring appears around whoever is talking. Anyone who finds it distracting can choose **Speaker highlight: turn off** under More. The choice is remembered on that device. The ring stays on for under a second after the voice stops, so short pauses between words do not make it blink.
 
 ### Captions and transcript
 
@@ -168,7 +186,7 @@ All of them are near the top of the script in `public/index.html`.
 
 - **TURN relay (`TURN_WORKER`).** Needed when someone behind a strict firewall cannot connect. See [Setting up a TURN relay](#setting-up-a-turn-relay) below.
 - **Background effects files.** They load from a public CDN (`SEG_BASE`). To serve them yourself, copy the folder of the npm package `@mediapipe/selfie_segmentation` (version 0.1.1675465747) into `public/mediapipe/` and set `SEG_BASE = 'mediapipe/'`.
-- **Other CDN libraries.** Tailwind CSS, Font Awesome, the QR-code library and the Firebase SDK also load from public CDNs. The app therefore needs an internet connection and will not work offline.
+- **Other libraries.** Tailwind CSS (built once, only the classes the app uses), a small subset of Font Awesome icons and the QR-code library are served from your own site (`tailwind.css`, `fontawesome-subset.css`, `fa-solid-subset.woff2`, `qrcode.js`), so they cannot go missing. Only the Firebase SDK still loads from Google's CDN. The app needs an internet connection anyway, for Firebase and for the video itself.
 - **`appId`.** This is only the name of the top-level folder inside Firestore (`zoom-clone`). If you change it, change it in `firestore.rules` too.
 
 ## Setting up a TURN relay
@@ -268,7 +286,7 @@ Then `firebase deploy --only hosting`. When someone joins a meeting, the app fet
 
 ## Limitations
 
-- Every participant connects to every other one (a "mesh"), so each person uploads one copy of their video per other participant. Beyond about 6 people, quality drops quickly on ordinary connections. This is not a replacement for a conference server.
+- Every participant connects to every other one (a "mesh"), so each person uploads one copy of their video per other participant. Beyond about 6 people, quality drops quickly on ordinary connections. This is not a replacement for a conference server. Lecture mode removes the connections between viewers, but the presenter's computer still compresses and uploads one copy per viewer.
 - Screen sharing is not possible from phone browsers. A workaround is to mirror the phone screen to a computer (for example with AirPlay on a Mac) and share that window.
 - Background effects use a segmentation model that is good, not perfect, around hair and fast movements, and they use noticeable CPU on old computers and phones.
 - Speech recognition, recording formats (.webm in most browsers) and some effects differ between browsers. Chrome and Edge are the best tested.
@@ -293,7 +311,7 @@ Then `firebase deploy --only hosting`. When someone joins a meeting, the app fet
 
 ## Credits and third-party software
 
-Simple Chat loads these from public CDNs at run time and does not redistribute them: [Firebase JS SDK](https://github.com/firebase/firebase-js-sdk) (Apache-2.0), [Tailwind CSS](https://tailwindcss.com/) (MIT), [Font Awesome Free](https://fontawesome.com/) (icons CC BY 4.0, fonts SIL OFL 1.1, code MIT), [MediaPipe Selfie Segmentation](https://github.com/google-ai-edge/mediapipe) (Apache-2.0) and [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) (MIT). Voice transcription uses the browser's built-in Web Speech API.
+Simple Chat loads the [Firebase JS SDK](https://github.com/firebase/firebase-js-sdk) (Apache-2.0) and [MediaPipe Selfie Segmentation](https://github.com/google-ai-edge/mediapipe) (Apache-2.0) from public CDNs at run time. It includes, in `public/`, a stylesheet generated with [Tailwind CSS](https://tailwindcss.com/) (MIT), a subset of [Font Awesome Free](https://fontawesome.com/) (icons CC BY 4.0, font SIL OFL 1.1, code MIT) and [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) by Kazuhiko Arase (MIT, license text in the file header). Voice transcription uses the browser's built-in Web Speech API.
 
 This project was written with the help of AI assistants.
 
